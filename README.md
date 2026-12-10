@@ -23,7 +23,7 @@ TransitNet is three modules: a convolutional filtering stack, multi-head attenti
 
 On low-signal-to-noise recovery tests, the network recovers injected Earth-size and sub-Earth-size transits at intermediate periods more readily than TLS or BLS. A forward pass over a folded curve is far faster than the same search with TLS or BLS on CPU. The attention weights also estimate the transit window and the mid-transit time, and the network stays small enough to retrain and to run over a large survey.
 
-This repository trains that classifier on phase-folded samples you have already prepared, scores those samples, and predicts a mid-transit time on one folded curve. Periodic chunk permutation (PCP) writes time-domain negative light curves from existing series. Folding, the injection-recovery campaign, and the search over real Kepler targets stay outside this repository.
+This repository trains that classifier on phase-folded samples you have already prepared, scores those samples, and predicts a mid-transit time on one folded curve. Periodic chunk permutation (PCP) writes time-domain negative light curves from existing series. 
 
 ## What you can run
 
