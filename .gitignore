@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+runs/
+data/processed/
+*.pth
+*.pt
+.DS_Store
+.claude/
+.cursor/

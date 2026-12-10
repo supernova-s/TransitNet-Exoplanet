@@ -1,0 +1,48 @@
+cff-version: 1.2.0
+message: If you use this software, please cite the article below.
+title: "TransitNet: A Compact Attention-Augmented Deep Learning Framework for Low-SNR Transit Blind Searches"
+type: software
+authors:
+  - given-names: Xingchen
+    family-names: Yan
+  - given-names: Jian
+    family-names: Ge
+  - given-names: Qingtian
+    family-names: Liu
+  - given-names: Kevin
+    family-names: Willis
+  - given-names: Quanquan
+    family-names: Hu
+  - given-names: Jiapeng
+    family-names: Zhu
+repository-code: https://github.com/supernova-s/TransitNet-Exoplanet
+url: https://arxiv.org/abs/2606.18932
+license: MIT
+keywords:
+  - exoplanets
+  - transit
+  - light curve
+  - deep learning
+preferred-citation:
+  type: article
+  title: "TransitNet: A Compact Attention-Augmented Deep Learning Framework for Low-SNR Transit Blind Searches"
+  authors:
+    - given-names: Xingchen
+      family-names: Yan
+    - given-names: Jian
+      family-names: Ge
+    - given-names: Qingtian
+      family-names: Liu
+    - given-names: Kevin
+      family-names: Willis
+    - given-names: Quanquan
+      family-names: Hu
+    - given-names: Jiapeng
+      family-names: Zhu
+  year: 2026
+  journal: Astronomy & Astrophysics
+  notes: "Accepted. Preprint: arXiv:2606.18932."
+  url: https://arxiv.org/abs/2606.18932
+  identifiers:
+    - type: other
+      value: "arXiv:2606.18932"

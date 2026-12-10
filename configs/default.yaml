@@ -1,0 +1,42 @@
+# Published TransitNet training setup.
+# Commands assume the repository root as the working directory.
+# batch_size 3072 is the value used for the paper model and needs a large GPU.
+# Lower it here if you are checking the code on a smaller device. That changes
+# the optimization path, so the resulting weights will not match a paper run.
+
+runtime:
+  device: auto
+  seed: 42
+  epochs: 30
+  k_folds: 5
+  val_fraction: 0.2
+  early_stopping_patience: 5
+  early_stopping_min_delta: 0.001
+  num_workers: 0
+  output_dir: runs
+
+dataset:
+  transit:
+    - data/processed/transit
+  non_transit:
+    - data/processed/non_transit
+
+model:
+  input_length: 4096
+  att_channels: 16
+  att_num_heads: 8
+  dropout: 0.08
+  attention_dropout: 0.05
+  output_classes: 1
+  fully_conv: [128, 64, 32, 16, 8]
+  channels_in: [1, 16, 32, 64, 128]
+  channels_out: [16, 32, 64, 128, 256]
+
+optim:
+  name: AdamW
+  learning_rate: 8.0e-4
+  weight_decay: 1.0e-6
+  batch_size: 3072
+
+evaluation:
+  threshold: 0.5
