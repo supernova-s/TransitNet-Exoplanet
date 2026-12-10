@@ -14,18 +14,20 @@
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.1+-EE4C2C.svg" alt="PyTorch 2.1+"></a>
 </p>
 
-TransitNet reads one phase-folded light curve, decides whether a transit is present, and places the mid-transit time with a small 1D convolutional encoder and multi-head attention. The model is described in:
+TransitNet is three modules: a convolutional filtering stack, multi-head attention, and a fully convolutional classifier. It reads one phase-folded light curve, decides whether a transit is present, and places the mid-transit time from the attention weights. The model is described in:
 
 > Xingchen Yan, Jian Ge, Qingtian Liu, Kevin Willis, Quanquan Hu, Jiapeng Zhu.
 > *TransitNet: A Compact Attention-Augmented Deep Learning Framework for Low-SNR Transit Blind Searches.*
 > Accepted by *Astronomy & Astrophysics*.
 > Preprint: [arXiv:2606.18932](https://arxiv.org/abs/2606.18932).
 
-This repository trains that classifier on phase-folded samples you have already prepared, scores those samples, and predicts a mid-transit time on one folded curve. Periodic chunk permutation (PCP) writes time-domain negative light curves from existing series. Folding, the injection-recovery campaign, and the search over real Kepler targets stay outside this repository. The **93.0%** Earth-size recovery rate in the paper is that separate experiment.
+On low-signal-to-noise recovery tests, the network recovers injected Earth-size and sub-Earth-size transits at intermediate periods more readily than TLS or BLS. A forward pass over a folded curve is far faster than the same search with TLS or BLS on CPU. The attention weights also estimate the transit window and the mid-transit time, and the network stays small enough to retrain and to run over a large survey.
+
+This repository trains that classifier on phase-folded samples you have already prepared, scores those samples, and predicts a mid-transit time on one folded curve. Periodic chunk permutation (PCP) writes time-domain negative light curves from existing series. Folding, the injection-recovery campaign, and the search over real Kepler targets stay outside this repository.
 
 ## What you can run
 
-| | |
+| Stage | Description |
 | --- | --- |
 | **Train** | Five-fold cross-validation on folded transit and non-transit `.npz` files |
 | **Evaluate** | Accuracy, precision, recall, F1, ROC, precision-recall, and a confusion matrix |
@@ -36,7 +38,7 @@ The published network takes 4096 phase bins. Five convolutional stages (1 → 16
 
 ## Install
 
-Tested with Python 3.9, PyTorch 2.1.0, NumPy 1.24, and PyYAML 6.0. `requirements.txt` allows newer compatible releases. A GPU is optional. The paper batch size of 3072 assumes a large GPU. On a smaller device, lower `optim.batch_size` in [`configs/default.yaml`](configs/default.yaml). That change moves the training trajectory away from the paper run.
+A GPU is optional. The paper batch size of 3072 assumes a large GPU. On a smaller device, lower `optim.batch_size` in [`configs/default.yaml`](configs/default.yaml). That change moves the training trajectory away from the paper run.
 
 ```bash
 python -m venv .venv
@@ -59,7 +61,7 @@ python -m evaluation.evaluate \
   --checkpoint runs/<timestamp>_cv/fold01/checkpoint.pt \
   --fold 1
 
-python -m inference.predict_t0 \
+python -m models.transitnet \
   --checkpoint runs/<timestamp>_cv/fold01/checkpoint.pt \
   --flux path/to/folded.npz \
   --period 35.2
@@ -89,10 +91,9 @@ TransitNet-Exoplanet/
 ├── assets/logo.png
 ├── configs/          default.yaml, pcp.yaml
 ├── data_prep/        periodic chunk permutation
-├── models/           TransitNet and multi-head attention
+├── models/           TransitNet, attention, and mid-transit time
 ├── training/         cross-validation trainer, dataset, loss
 ├── evaluation/       metrics and TensorBoard figures
-├── inference/        mid-transit time
 ├── scripts/          environment check
 └── docs/             data, training, evaluation, transit time
 ```

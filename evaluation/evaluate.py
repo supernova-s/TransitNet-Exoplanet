@@ -18,8 +18,8 @@ The second form scores every file in the two directories. It does not apply
 the cross-validation split. ``--logdir`` writes the same TensorBoard test
 figures as training and is optional.
 
-These metrics describe the folded transit / non-transit classifier. They are
-not the 93.0% Earth-size recovery rate in the paper. That rate comes from a
+These are evaluation metrics from training the folded classifier. They are
+not blind-search metrics. The paper's Earth-size recovery rate comes from a
 separate period-grid injection-recovery experiment, which is outside this
 repository.
 """
@@ -49,16 +49,7 @@ from evaluation.tensorboard_log import log_test, open_writer
 from models.transitnet import build_transitnet
 from training.dataset import LightCurveDataset
 from training.losses import binary_logits_loss
-from training.train import (
-    PROJECT_ROOT,
-    collect_scores,
-    dataset_from_config,
-    iter_folds,
-    load_config,
-    resolve_device,
-    make_loader,
-    set_seed,
-)
+from training.train import PROJECT_ROOT, Trainer
 
 
 def tpr_at_fpr(labels: np.ndarray, scores: np.ndarray, max_fpr: float = 0.01) -> Optional[float]:
@@ -202,11 +193,11 @@ def evaluate_split(
     logdir: Optional[Path] = None,
 ) -> dict[str, Any]:
     runtime = config["runtime"]
-    set_seed(int(runtime["seed"]))
-    device = resolve_device(device_name or str(runtime["device"]))
-    dataset = dataset_from_config(config)
+    Trainer.set_seed(int(runtime["seed"]))
+    device = Trainer.resolve_device(device_name or str(runtime["device"]))
+    dataset = Trainer.dataset_from_config(config)
     chosen = None
-    for fold_id, _fit, _val, test_idx in iter_folds(
+    for fold_id, _fit, _val, test_idx in Trainer.iter_folds(
         dataset.labels,
         k_folds=int(runtime["k_folds"]),
         val_fraction=float(runtime["val_fraction"]),
@@ -219,7 +210,7 @@ def evaluate_split(
         raise ValueError(f"Fold {fold} is outside 1..{runtime['k_folds']}.")
 
     model = load_checkpoint(checkpoint, config, device)
-    loader = make_loader(
+    loader = Trainer.make_loader(
         dataset,
         chosen,
         batch_size=int(config["optim"]["batch_size"]),
@@ -228,7 +219,7 @@ def evaluate_split(
         device=device,
     )
     threshold = float(config["evaluation"]["threshold"])
-    scored = collect_scores(
+    scored = Trainer.collect_scores(
         model,
         loader,
         device,
@@ -252,14 +243,14 @@ def evaluate_directories(
     device_name: Optional[str] = None,
     logdir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    device = resolve_device(device_name or str(config["runtime"]["device"]))
+    device = Trainer.resolve_device(device_name or str(config["runtime"]["device"]))
     dataset = LightCurveDataset(transit_dirs, non_transit_dirs)
     expected = int(config["model"]["input_length"])
     if dataset.seq_len != expected:
         raise ValueError(f"Sample length {dataset.seq_len} does not match model.input_length {expected}.")
 
     model = load_checkpoint(checkpoint, config, device)
-    loader = make_loader(
+    loader = Trainer.make_loader(
         dataset,
         np.arange(len(dataset)),
         batch_size=int(config["optim"]["batch_size"]),
@@ -268,7 +259,7 @@ def evaluate_directories(
         device=device,
     )
     threshold = float(config["evaluation"]["threshold"])
-    scored = collect_scores(
+    scored = Trainer.collect_scores(
         model,
         loader,
         device,
@@ -298,7 +289,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    config = load_config(args.config)
+    config = Trainer.load_config(args.config)
     directory_mode = args.transit_dir is not None or args.non_transit_dir is not None
     if directory_mode:
         if not args.transit_dir or not args.non_transit_dir:

@@ -1,6 +1,6 @@
 # Evaluation
 
-These metrics describe the folded transit / non-transit classifier. Transit is the positive class. Recall here is the fraction of folded transit vectors scored above the decision threshold. It is a different number from the paper's 93.0% recovery rate.
+These are evaluation metrics from training the folded classifier. They are not blind-search metrics. Transit is the positive class.
 
 Score one cross-validation test fold. The fold index follows the same seed and file order as training, so the directories must be the ones used for that run.
 

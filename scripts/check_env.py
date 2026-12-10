@@ -36,8 +36,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Minimum versions from requirements.txt. Paper pins are the versions named
-# in the README for the original training runs.
+# Minimum versions from requirements.txt. Paper pins are the versions used
+# for the original training runs.
 MINIMUM_PACKAGES = {
     "numpy": ((1, 24), "numpy"),
     "PyYAML": ((6, 0), "yaml"),
