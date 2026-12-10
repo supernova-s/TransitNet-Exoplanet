@@ -1,0 +1,13 @@
+# Periodic chunk permutation. Paths are resolved from the repository root.
+# Run: python -m data_prep.pcp --config configs/pcp.yaml
+
+pcp:
+  tmlc_paths:
+    - data/raw
+  out_root: data/pcp
+  period_range: [30.0, 60.0]
+  n_periods: 1
+  n_shuffles: 1
+  min_period_spacing: 1.0
+  min_chunks: 2
+  seed: 42

@@ -3,9 +3,9 @@
 
 Run from the repository root:
 
-    python scripts/check_env.py
-    python scripts/check_env.py --config configs/default.yaml
-    python scripts/check_env.py --strict
+    ./scripts/check_env.sh
+    ./scripts/check_env.sh --config configs/default.yaml
+    ./scripts/check_env.sh --strict
 
 The default config is ``configs/default.yaml``. Each check is printed with a
 one-column text mark: ``✓`` passed, ``!`` warning, ``✗`` failed. The process
@@ -44,6 +44,9 @@ MINIMUM_PACKAGES = {
     "scikit-learn": ((1, 3), "sklearn"),
     "torch": ((2, 1), "torch"),
     "tqdm": ((4, 66), "tqdm"),
+    "matplotlib": ((3, 7), "matplotlib"),
+    "scipy": ((1, 11), "scipy"),
+    "tensorboard": ((2, 14), "tensorboard"),
 }
 # (distribution, paper version, match). "prefix" accepts 1.24.x / 2.1.0+cuXXX.
 # scikit-learn and tqdm were only bounded from below in the paper environment.
@@ -254,7 +257,11 @@ def check_packages() -> tuple[list[Check], dict[str, Any]]:
             minimum_text = ".".join(str(part) for part in minimum)
             checks.append(Check(dist_name, "FAIL", f"{found} is older than the required {minimum_text}."))
             continue
-        paper, match = PAPER_PACKAGES[dist_name]
+        paper_pin = PAPER_PACKAGES.get(dist_name)
+        if paper_pin is None:
+            checks.append(Check(dist_name, "PASS", found))
+            continue
+        paper, match = paper_pin
         if not paper_version_ok(found, paper, match):
             checks.append(
                 Check(
@@ -677,6 +684,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     checks.append(check_working_directory())
     package_checks, modules = check_packages()
     checks.extend(package_checks)
+    if "torch" in modules:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except Exception as exc:
+            checks.append(Check("SummaryWriter", "FAIL", f"torch.utils.tensorboard.SummaryWriter: {exc}"))
+        else:
+            if SummaryWriter is None:
+                checks.append(Check("SummaryWriter", "FAIL", "SummaryWriter did not import."))
+            else:
+                checks.append(Check("SummaryWriter", "PASS", "torch.utils.tensorboard.SummaryWriter"))
 
     config: Optional[dict[str, Any]] = None
     config_path = args.config.expanduser()

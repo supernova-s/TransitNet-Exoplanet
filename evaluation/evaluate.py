@@ -11,10 +11,12 @@ Examples, from the repository root:
         --config configs/default.yaml \\
         --checkpoint path/to/checkpoint.pt \\
         --transit-dir data/processed/transit \\
-        --non-transit-dir data/processed/non_transit
+        --non-transit-dir data/processed/non_transit \\
+        --logdir runs/eval_tb
 
 The second form scores every file in the two directories. It does not apply
-the cross-validation split.
+the cross-validation split. ``--logdir`` writes the same TensorBoard test
+figures as training and is optional.
 
 These metrics describe the folded transit / non-transit classifier. They are
 not the 93.0% Earth-size recovery rate in the paper. That rate comes from a
@@ -41,8 +43,10 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 
+from evaluation.tensorboard_log import log_test, open_writer
 from models.transitnet import build_transitnet
 from training.dataset import LightCurveDataset
+from training.losses import binary_logits_loss
 from training.train import (
     PROJECT_ROOT,
     collect_scores,
@@ -112,6 +116,8 @@ def _print_report(report: dict[str, Any]) -> None:
     matrix = report["confusion_matrix"]
     print(f"n = {report['n']}")
     print(f"threshold = {report['threshold']}")
+    if "loss" in report:
+        print(f"loss = {report['loss']:.4f}")
     print(f"accuracy = {report['accuracy']:.4f}")
     print(f"precision (transit) = {report['precision_transit']:.4f}")
     print(f"recall (transit) = {report['recall_transit']:.4f}")
@@ -124,12 +130,38 @@ def _print_report(report: dict[str, Any]) -> None:
     print(f"  {matrix[1]}")
 
 
+def _log_if_requested(
+    logdir: Optional[Path],
+    tag: str,
+    scored: dict[str, Any],
+    threshold: float,
+    *,
+    step: int,
+) -> None:
+    if logdir is None:
+        return
+    writer = open_writer(logdir)
+    try:
+        log_test(
+            writer,
+            tag,
+            labels=scored["labels"],
+            scores=scored["scores"],
+            threshold=threshold,
+            loss=float(scored["loss"]),
+            step=step,
+        )
+    finally:
+        writer.close()
+
+
 def evaluate_split(
     config: dict[str, Any],
     checkpoint: Path,
     *,
     fold: int,
     device_name: Optional[str] = None,
+    logdir: Optional[Path] = None,
 ) -> dict[str, Any]:
     runtime = config["runtime"]
     set_seed(int(runtime["seed"]))
@@ -157,10 +189,19 @@ def evaluate_split(
         balanced=False,
         device=device,
     )
-    scored = collect_scores(model, loader, device, threshold=float(config["evaluation"]["threshold"]))
-    report = metric_report(scored["labels"], scored["scores"], float(config["evaluation"]["threshold"]))
+    threshold = float(config["evaluation"]["threshold"])
+    scored = collect_scores(
+        model,
+        loader,
+        device,
+        binary_logits_loss().to(device),
+        threshold,
+    )
+    report = metric_report(scored["labels"], scored["scores"], threshold)
+    report["loss"] = float(scored["loss"])
     report["fold"] = fold
     report["n_test"] = int(chosen.size)
+    _log_if_requested(logdir, f"fold_{fold:02d}", scored, threshold, step=fold)
     return report
 
 
@@ -171,6 +212,7 @@ def evaluate_directories(
     non_transit_dirs: list[Path],
     *,
     device_name: Optional[str] = None,
+    logdir: Optional[Path] = None,
 ) -> dict[str, Any]:
     device = resolve_device(device_name or str(config["runtime"]["device"]))
     dataset = LightCurveDataset(transit_dirs, non_transit_dirs)
@@ -187,8 +229,18 @@ def evaluate_directories(
         balanced=False,
         device=device,
     )
-    scored = collect_scores(model, loader, device, threshold=float(config["evaluation"]["threshold"]))
-    return metric_report(scored["labels"], scored["scores"], float(config["evaluation"]["threshold"]))
+    threshold = float(config["evaluation"]["threshold"])
+    scored = collect_scores(
+        model,
+        loader,
+        device,
+        binary_logits_loss().to(device),
+        threshold,
+    )
+    report = metric_report(scored["labels"], scored["scores"], threshold)
+    report["loss"] = float(scored["loss"])
+    _log_if_requested(logdir, "heldout", scored, threshold, step=0)
+    return report
 
 
 def main() -> None:
@@ -200,6 +252,12 @@ def main() -> None:
     parser.add_argument("--non-transit-dir", type=Path, action="append", default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path.")
+    parser.add_argument(
+        "--logdir",
+        type=Path,
+        default=None,
+        help="Optional TensorBoard directory for the ROC, PR, and confusion-matrix figures.",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -213,10 +271,17 @@ def main() -> None:
             args.transit_dir,
             args.non_transit_dir,
             device_name=args.device,
+            logdir=args.logdir,
         )
     else:
         fold = 1 if args.fold is None else args.fold
-        report = evaluate_split(config, args.checkpoint, fold=fold, device_name=args.device)
+        report = evaluate_split(
+            config,
+            args.checkpoint,
+            fold=fold,
+            device_name=args.device,
+            logdir=args.logdir,
+        )
 
     _print_report(report)
     if args.output is not None:

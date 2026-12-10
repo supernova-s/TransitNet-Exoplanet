@@ -12,8 +12,9 @@ The split matches the training run that produced the original checkpoints:
    The stratified split seed is ``seed + fold``.
 3. Draw class-balanced minibatches with replacement on the fit and validation
    sets. Early stopping watches validation accuracy on that balanced draw.
-4. After each fold, restore the weights with the best validation accuracy and
-   score every test sample once (no resampling).
+4. Each epoch also records test loss on the current weights. That curve is not
+   used for early stopping. After each fold, restore the weights with the best
+   validation accuracy and score every test sample once (no resampling).
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ import yaml
 from sklearn.model_selection import KFold, train_test_split
 from torch.utils.data import DataLoader, Subset
 
+from evaluation.tensorboard_log import log_epoch, log_test, open_writer
 from models.transitnet import TransitNet, build_transitnet
 from training.dataset import LightCurveDataset, class_balanced_sampler
 from training.losses import binary_logits_loss
@@ -214,11 +216,14 @@ def collect_scores(
     threshold: float = 0.5,
     *,
     progress_desc: Optional[str] = None,
+    keep_arrays: bool = True,
 ) -> dict[str, Any]:
     """Score every batch currently drawn by ``loader``.
 
     Loss and accuracy come from the same draw. A class-balanced loader therefore
     reports metrics on one resampled pass, which is what early stopping uses.
+    ``keep_arrays`` stores ``labels``, ``scores``, and ``logits``. Epoch-wise
+    test loss sets it false so the curve does not retain every score vector.
     """
     model.eval()
     total_loss = 0.0
@@ -226,6 +231,7 @@ def collect_scores(
     correct = 0
     scores: list[np.ndarray] = []
     labels: list[np.ndarray] = []
+    logits_out: list[np.ndarray] = []
     bar = _open_bar(len(loader), progress_desc) if progress_desc else None
     try:
         for data, targets in loader:
@@ -239,8 +245,10 @@ def collect_scores(
             predictions = (probabilities >= threshold).long()
             total += int(targets_long.numel())
             correct += int((predictions == targets_long).sum().item())
-            scores.append(probabilities.detach().cpu().numpy())
-            labels.append(targets_long.detach().cpu().numpy())
+            if keep_arrays:
+                scores.append(probabilities.detach().cpu().numpy())
+                labels.append(targets_long.detach().cpu().numpy())
+                logits_out.append(logits.view(-1).detach().cpu().numpy())
             if bar is not None:
                 bar.update(1)
                 postfix: dict[str, str] = {"acc": f"{correct / total:.4f}"}
@@ -252,12 +260,15 @@ def collect_scores(
             bar.close()
     if total == 0:
         raise RuntimeError("A data loader produced zero samples.")
-    return {
+    result: dict[str, Any] = {
         "loss": (total_loss / total) if criterion is not None else None,
         "accuracy": correct / total,
-        "scores": np.concatenate(scores),
-        "labels": np.concatenate(labels),
     }
+    if keep_arrays:
+        result["scores"] = np.concatenate(scores)
+        result["labels"] = np.concatenate(labels)
+        result["logits"] = np.concatenate(logits_out)
+    return result
 
 
 def train_one_fold(
@@ -265,11 +276,13 @@ def train_one_fold(
     dataset: LightCurveDataset,
     fit_idx: np.ndarray,
     val_idx: np.ndarray,
+    test_idx: np.ndarray,
     *,
     config: dict[str, Any],
     device: torch.device,
     fold_dir: Path,
     fold: int,
+    writer: Any = None,
 ) -> dict[str, Any]:
     runtime = config["runtime"]
     optim_cfg = config["optim"]
@@ -285,6 +298,9 @@ def train_one_fold(
     )
     val_loader = make_loader(
         dataset, val_idx, batch_size=batch_size, num_workers=num_workers, balanced=True, device=device
+    )
+    test_loader = make_loader(
+        dataset, test_idx, batch_size=batch_size, num_workers=num_workers, balanced=False, device=device
     )
     criterion = binary_logits_loss().to(device)
     if str(optim_cfg["name"]).lower() != "adamw":
@@ -319,18 +335,40 @@ def train_one_fold(
         )
         val_loss = float(validation["loss"])
         val_accuracy = float(validation["accuracy"])
+        tested = collect_scores(
+            model,
+            test_loader,
+            device,
+            criterion,
+            threshold,
+            progress_desc=f"fold {fold:02d}  {epoch:02d}/{epochs:02d} test",
+            keep_arrays=False,
+        )
+        test_loss = float(tested["loss"])
         history.append(
             {
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "test_loss": test_loss,
                 "val_accuracy": val_accuracy,
             }
         )
         print(
             f"  epoch {epoch:02d}/{epochs:02d}  "
-            f"train_loss={train_loss:.4f}  val_loss={val_loss:.4f}  val_acc={val_accuracy:.4f}"
+            f"train_loss={train_loss:.4f}  val_loss={val_loss:.4f}  "
+            f"test_loss={test_loss:.4f}  val_acc={val_accuracy:.4f}"
         )
+        if writer is not None:
+            log_epoch(
+                writer,
+                fold,
+                epoch,
+                train_loss=train_loss,
+                val_loss=val_loss,
+                test_loss=test_loss,
+                val_accuracy=val_accuracy,
+            )
 
         if best_state is None or val_accuracy - best_accuracy >= min_delta:
             best_accuracy = val_accuracy
@@ -358,9 +396,12 @@ def train_one_fold(
         checkpoint_path,
     )
     with (fold_dir / "history.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["epoch", "train_loss", "val_loss", "val_accuracy"])
-        writer.writeheader()
-        writer.writerows(history)
+        table = csv.DictWriter(
+            handle,
+            fieldnames=["epoch", "train_loss", "val_loss", "test_loss", "val_accuracy"],
+        )
+        table.writeheader()
+        table.writerows(history)
 
     return {
         "best_val_accuracy": best_accuracy,
@@ -387,6 +428,7 @@ def run_training(config: dict[str, Any], output_dir: Path) -> Path:
     with (run_dir / "config.yaml").open("w", encoding="utf-8") as handle:
         yaml.safe_dump(config, handle, sort_keys=False)
 
+    log_dir = run_dir / "tensorboard"
     print(
         f"Device: {device}\n"
         f"Samples: {len(dataset)}  transit: {dataset.n_transit}  non-transit: {dataset.n_non_transit}\n"
@@ -396,79 +438,100 @@ def run_training(config: dict[str, Any], output_dir: Path) -> Path:
 
     fold_records = []
     started = time.perf_counter()
-    for fold, fit_idx, val_idx, test_idx in iter_folds(
-        dataset.labels,
-        k_folds=int(runtime["k_folds"]),
-        val_fraction=float(runtime["val_fraction"]),
-        seed=seed,
-    ):
-        print(f"Fold {fold:02d}  fit={fit_idx.size}  val={val_idx.size}  test={test_idx.size}")
-        model = build_transitnet(config["model"]).to(device)
-        record = train_one_fold(
-            model,
-            dataset,
-            fit_idx,
-            val_idx,
-            config=config,
-            device=device,
-            fold_dir=run_dir / f"fold{fold:02d}",
-            fold=fold,
-        )
-        test_loader = make_loader(
-            dataset,
-            test_idx,
-            batch_size=int(config["optim"]["batch_size"]),
-            num_workers=int(runtime.get("num_workers", 0)),
-            balanced=False,
-            device=device,
-        )
-        held_out = collect_scores(
-            model,
-            test_loader,
-            device,
-            threshold=float(config["evaluation"]["threshold"]),
-            progress_desc=f"fold {fold:02d} test",
-        )
-        from evaluation.evaluate import metric_report
-
-        report = metric_report(
-            held_out["labels"],
-            held_out["scores"],
-            threshold=float(config["evaluation"]["threshold"]),
-        )
-        record.update(
-            {
-                "fold": fold,
-                "n_fit": int(fit_idx.size),
-                "n_val": int(val_idx.size),
-                "n_test": int(test_idx.size),
-                "test": report,
-            }
-        )
-        fold_records.append(record)
-        print(
-            f"  test accuracy={report['accuracy']:.4f}  "
-            f"recall={report['recall_transit']:.4f}  roc_auc={report['roc_auc']}"
-        )
-        with (run_dir / "splits.json").open("w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "seed": seed,
-                    "k_folds": int(runtime["k_folds"]),
-                    "val_fraction": float(runtime["val_fraction"]),
-                    "folds": [
-                        {
-                            "fold": item["fold"],
-                            "n_fit": item["n_fit"],
-                            "n_val": item["n_val"],
-                            "n_test": item["n_test"],
-                        }
-                        for item in fold_records
-                    ],
-                },
-                handle,
-                indent=2,
+    writer = open_writer(log_dir)
+    try:
+        for fold, fit_idx, val_idx, test_idx in iter_folds(
+            dataset.labels,
+            k_folds=int(runtime["k_folds"]),
+            val_fraction=float(runtime["val_fraction"]),
+            seed=seed,
+        ):
+            print(f"Fold {fold:02d}  fit={fit_idx.size}  val={val_idx.size}  test={test_idx.size}")
+            fold_dir = run_dir / f"fold{fold:02d}"
+            model = build_transitnet(config["model"]).to(device)
+            record = train_one_fold(
+                model,
+                dataset,
+                fit_idx,
+                val_idx,
+                test_idx,
+                config=config,
+                device=device,
+                fold_dir=fold_dir,
+                fold=fold,
+                writer=writer,
             )
+            test_loader = make_loader(
+                dataset,
+                test_idx,
+                batch_size=int(config["optim"]["batch_size"]),
+                num_workers=int(runtime.get("num_workers", 0)),
+                balanced=False,
+                device=device,
+            )
+            threshold = float(config["evaluation"]["threshold"])
+            held_out = collect_scores(
+                model,
+                test_loader,
+                device,
+                binary_logits_loss().to(device),
+                threshold,
+                progress_desc=f"fold {fold:02d} test",
+            )
+            from evaluation.evaluate import metric_report
+
+            report = metric_report(held_out["labels"], held_out["scores"], threshold)
+            report["loss"] = float(held_out["loss"])
+            np.savez_compressed(
+                fold_dir / "scores.npz",
+                labels=np.asarray(held_out["labels"], dtype=np.int64),
+                scores=np.asarray(held_out["scores"], dtype=np.float32),
+                logits=np.asarray(held_out["logits"], dtype=np.float32),
+            )
+            log_test(
+                writer,
+                f"fold_{fold:02d}",
+                labels=held_out["labels"],
+                scores=held_out["scores"],
+                threshold=threshold,
+                loss=report["loss"],
+                step=fold,
+            )
+            record.update(
+                {
+                    "fold": fold,
+                    "n_fit": int(fit_idx.size),
+                    "n_val": int(val_idx.size),
+                    "n_test": int(test_idx.size),
+                    "test": report,
+                }
+            )
+            fold_records.append(record)
+            print(
+                f"  test loss={report['loss']:.4f}  accuracy={report['accuracy']:.4f}  "
+                f"recall={report['recall_transit']:.4f}  roc_auc={report['roc_auc']}"
+            )
+            with (run_dir / "splits.json").open("w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "seed": seed,
+                        "k_folds": int(runtime["k_folds"]),
+                        "val_fraction": float(runtime["val_fraction"]),
+                        "folds": [
+                            {
+                                "fold": item["fold"],
+                                "n_fit": item["n_fit"],
+                                "n_val": item["n_val"],
+                                "n_test": item["n_test"],
+                            }
+                            for item in fold_records
+                        ],
+                    },
+                    handle,
+                    indent=2,
+                )
+    finally:
+        writer.close()
 
     summary = {
         "device": str(device),
@@ -494,6 +557,7 @@ def main() -> None:
     output_dir = args.output_dir or (PROJECT_ROOT / str(config["runtime"].get("output_dir", "runs")))
     run_dir = run_training(config, Path(output_dir))
     print(f"Finished. Summary: {run_dir / 'summary.json'}")
+    print(f"TensorBoard: tensorboard --logdir {run_dir / 'tensorboard'}")
 
 
 if __name__ == "__main__":

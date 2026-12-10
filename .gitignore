@@ -4,6 +4,7 @@ __pycache__/
 venv/
 runs/
 data/processed/
+data/pcp/
 *.pth
 *.pt
 .DS_Store
