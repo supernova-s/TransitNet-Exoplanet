@@ -25,9 +25,11 @@ import json
 import random
 import sys
 import time
+import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional, TextIO
 
 import numpy as np
 import torch
@@ -37,12 +39,50 @@ import yaml
 from sklearn.model_selection import KFold, train_test_split
 from torch.utils.data import DataLoader, Subset
 
-from evaluation.tensorboard_log import log_epoch, log_test, open_writer
+from evaluation.tensorboard_log import cv_mean_metrics, log_cv_mean, log_epoch, log_test, open_writer
 from models.transitnet import TransitNet, build_transitnet
 from training.dataset import LightCurveDataset, class_balanced_sampler
 from training.losses import binary_logits_loss
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _Tee:
+    """Write to the original stream and a log file. ``isatty`` follows the original stream."""
+
+    def __init__(self, primary: TextIO, secondary: TextIO) -> None:
+        self.primary = primary
+        self.secondary = secondary
+
+    def write(self, data: str) -> int:
+        self.primary.write(data)
+        self.secondary.write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        self.primary.flush()
+        self.secondary.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self.primary, "isatty", lambda: False)())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.primary, name)
+
+
+@contextmanager
+def _tee_stdio(path: Path) -> Iterator[None]:
+    """Copy stdout and stderr into ``path`` for the duration of the block."""
+    handle = path.open("w", encoding="utf-8")
+    old_out, old_err = sys.stdout, sys.stderr
+    sys.stdout = _Tee(old_out, handle)
+    sys.stderr = _Tee(old_err, handle)
+    try:
+        yield
+    finally:
+        sys.stdout = old_out
+        sys.stderr = old_err
+        handle.close()
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -410,7 +450,119 @@ def train_one_fold(
     }
 
 
-def run_training(config: dict[str, Any], output_dir: Path) -> Path:
+def _train_folds(
+    config: dict[str, Any],
+    dataset: LightCurveDataset,
+    device: torch.device,
+    run_dir: Path,
+    writer: Any,
+    fold_records: list[dict[str, Any]],
+    *,
+    folds: Optional[int] = None,
+) -> None:
+    runtime = config["runtime"]
+    seed = int(runtime["seed"])
+    k_folds = int(runtime["k_folds"])
+    if folds is not None and not 1 <= folds <= k_folds:
+        raise ValueError(f"--folds must be between 1 and k_folds ({k_folds}).")
+    for fold, fit_idx, val_idx, test_idx in iter_folds(
+        dataset.labels,
+        k_folds=k_folds,
+        val_fraction=float(runtime["val_fraction"]),
+        seed=seed,
+    ):
+        if folds is not None and fold > folds:
+            break
+        print(f"Fold {fold:02d}  fit={fit_idx.size}  val={val_idx.size}  test={test_idx.size}")
+        fold_dir = run_dir / f"fold{fold:02d}"
+        model = build_transitnet(config["model"]).to(device)
+        record = train_one_fold(
+            model,
+            dataset,
+            fit_idx,
+            val_idx,
+            test_idx,
+            config=config,
+            device=device,
+            fold_dir=fold_dir,
+            fold=fold,
+            writer=writer,
+        )
+        test_loader = make_loader(
+            dataset,
+            test_idx,
+            batch_size=int(config["optim"]["batch_size"]),
+            num_workers=int(runtime.get("num_workers", 0)),
+            balanced=False,
+            device=device,
+        )
+        threshold = float(config["evaluation"]["threshold"])
+        held_out = collect_scores(
+            model,
+            test_loader,
+            device,
+            binary_logits_loss().to(device),
+            threshold,
+            progress_desc=f"fold {fold:02d} test",
+        )
+        from evaluation.evaluate import metric_report
+
+        report = metric_report(held_out["labels"], held_out["scores"], threshold)
+        report["loss"] = float(held_out["loss"])
+        np.savez_compressed(
+            fold_dir / "scores.npz",
+            labels=np.asarray(held_out["labels"], dtype=np.int64),
+            scores=np.asarray(held_out["scores"], dtype=np.float32),
+            logits=np.asarray(held_out["logits"], dtype=np.float32),
+        )
+        log_test(
+            writer,
+            f"fold_{fold:02d}",
+            labels=held_out["labels"],
+            scores=held_out["scores"],
+            threshold=threshold,
+            loss=report["loss"],
+            step=fold,
+        )
+        record.update(
+            {
+                "fold": fold,
+                "n_fit": int(fit_idx.size),
+                "n_val": int(val_idx.size),
+                "n_test": int(test_idx.size),
+                "test": report,
+            }
+        )
+        fold_records.append(record)
+        print(
+            f"  test loss={report['loss']:.4f}  accuracy={report['accuracy']:.4f}  "
+            f"recall={report['recall_transit']:.4f}  roc_auc={report['roc_auc']}"
+        )
+        n_parameters = sum(parameter.numel() for parameter in model.parameters())
+        finished = [item["test"] for item in fold_records]
+        print(log_cv_mean(writer, finished, n_parameters=n_parameters, step=len(finished)))
+        with (run_dir / "splits.json").open("w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "seed": seed,
+                    "k_folds": int(runtime["k_folds"]),
+                    "val_fraction": float(runtime["val_fraction"]),
+                    "folds": [
+                        {
+                            "fold": item["fold"],
+                            "n_fit": item["n_fit"],
+                            "n_val": item["n_val"],
+                            "n_test": item["n_test"],
+                        }
+                        for item in fold_records
+                    ],
+                },
+                handle,
+                indent=2,
+            )
+
+
+def run_training(config: dict[str, Any], output_dir: Path, *, folds: Optional[int] = None) -> Path:
     runtime = config["runtime"]
     seed = int(runtime["seed"])
     set_seed(seed)
@@ -429,121 +581,54 @@ def run_training(config: dict[str, Any], output_dir: Path) -> Path:
         yaml.safe_dump(config, handle, sort_keys=False)
 
     log_dir = run_dir / "tensorboard"
-    print(
-        f"Device: {device}\n"
-        f"Samples: {len(dataset)}  transit: {dataset.n_transit}  non-transit: {dataset.n_non_transit}\n"
-        f"Length: {dataset.seq_len}\n"
-        f"Run directory: {run_dir}"
-    )
-
     fold_records = []
+    mean_metrics: Optional[dict[str, Any]] = None
+    n_parameters: Optional[int] = None
     started = time.perf_counter()
-    writer = open_writer(log_dir)
-    try:
-        for fold, fit_idx, val_idx, test_idx in iter_folds(
-            dataset.labels,
-            k_folds=int(runtime["k_folds"]),
-            val_fraction=float(runtime["val_fraction"]),
-            seed=seed,
-        ):
-            print(f"Fold {fold:02d}  fit={fit_idx.size}  val={val_idx.size}  test={test_idx.size}")
-            fold_dir = run_dir / f"fold{fold:02d}"
-            model = build_transitnet(config["model"]).to(device)
-            record = train_one_fold(
-                model,
+    with _tee_stdio(run_dir / "train.log"):
+        print(
+            f"Device: {device}\n"
+            f"Samples: {len(dataset)}  transit: {dataset.n_transit}  non-transit: {dataset.n_non_transit}\n"
+            f"Length: {dataset.seq_len}\n"
+            f"Run directory: {run_dir}"
+        )
+        writer = open_writer(log_dir)
+        try:
+            _train_folds(
+                config,
                 dataset,
-                fit_idx,
-                val_idx,
-                test_idx,
-                config=config,
-                device=device,
-                fold_dir=fold_dir,
-                fold=fold,
-                writer=writer,
-            )
-            test_loader = make_loader(
-                dataset,
-                test_idx,
-                batch_size=int(config["optim"]["batch_size"]),
-                num_workers=int(runtime.get("num_workers", 0)),
-                balanced=False,
-                device=device,
-            )
-            threshold = float(config["evaluation"]["threshold"])
-            held_out = collect_scores(
-                model,
-                test_loader,
                 device,
-                binary_logits_loss().to(device),
-                threshold,
-                progress_desc=f"fold {fold:02d} test",
-            )
-            from evaluation.evaluate import metric_report
-
-            report = metric_report(held_out["labels"], held_out["scores"], threshold)
-            report["loss"] = float(held_out["loss"])
-            np.savez_compressed(
-                fold_dir / "scores.npz",
-                labels=np.asarray(held_out["labels"], dtype=np.int64),
-                scores=np.asarray(held_out["scores"], dtype=np.float32),
-                logits=np.asarray(held_out["logits"], dtype=np.float32),
-            )
-            log_test(
+                run_dir,
                 writer,
-                f"fold_{fold:02d}",
-                labels=held_out["labels"],
-                scores=held_out["scores"],
-                threshold=threshold,
-                loss=report["loss"],
-                step=fold,
+                fold_records,
+                folds=folds,
             )
-            record.update(
-                {
-                    "fold": fold,
-                    "n_fit": int(fit_idx.size),
-                    "n_val": int(val_idx.size),
-                    "n_test": int(test_idx.size),
-                    "test": report,
-                }
-            )
-            fold_records.append(record)
-            print(
-                f"  test loss={report['loss']:.4f}  accuracy={report['accuracy']:.4f}  "
-                f"recall={report['recall_transit']:.4f}  roc_auc={report['roc_auc']}"
-            )
-            with (run_dir / "splits.json").open("w", encoding="utf-8") as handle:
-                json.dump(
-                    {
-                        "seed": seed,
-                        "k_folds": int(runtime["k_folds"]),
-                        "val_fraction": float(runtime["val_fraction"]),
-                        "folds": [
-                            {
-                                "fold": item["fold"],
-                                "n_fit": item["n_fit"],
-                                "n_val": item["n_val"],
-                                "n_test": item["n_test"],
-                            }
-                            for item in fold_records
-                        ],
-                    },
-                    handle,
-                    indent=2,
-                )
-    finally:
-        writer.close()
+            if fold_records:
+                reports = [record["test"] for record in fold_records]
+                mean_metrics = cv_mean_metrics(reports)
+                n_parameters = sum(parameter.numel() for parameter in build_transitnet(config["model"]).parameters())
+                mean_metrics["n_parameters"] = n_parameters
+        except Exception:
+            traceback.print_exc()
+            raise
+        finally:
+            writer.close()
 
-    summary = {
-        "device": str(device),
-        "n_samples": len(dataset),
-        "n_transit": dataset.n_transit,
-        "n_non_transit": dataset.n_non_transit,
-        "seq_len": dataset.seq_len,
-        "seconds": time.perf_counter() - started,
-        "folds": fold_records,
-    }
-    with (run_dir / "summary.json").open("w", encoding="utf-8") as handle:
-        json.dump(summary, handle, indent=2)
+        summary = {
+            "device": str(device),
+            "n_samples": len(dataset),
+            "n_transit": dataset.n_transit,
+            "n_non_transit": dataset.n_non_transit,
+            "seq_len": dataset.seq_len,
+            "seconds": time.perf_counter() - started,
+            "n_parameters": n_parameters,
+            "mean": mean_metrics,
+            "folds": fold_records,
+        }
+        with (run_dir / "summary.json").open("w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2)
+        print(f"Finished. Summary: {run_dir / 'summary.json'}")
+        print(f"TensorBoard: tensorboard --logdir {run_dir / 'tensorboard'}")
     return run_dir
 
 
@@ -551,13 +636,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train TransitNet with the original cross-validation setup.")
     parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "configs" / "default.yaml")
     parser.add_argument("--output-dir", type=Path, default=None, help="Overrides runtime.output_dir.")
+    parser.add_argument(
+        "--folds",
+        type=int,
+        default=None,
+        help="Train only the first N splits. Default is runtime.k_folds.",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
     output_dir = args.output_dir or (PROJECT_ROOT / str(config["runtime"].get("output_dir", "runs")))
-    run_dir = run_training(config, Path(output_dir))
-    print(f"Finished. Summary: {run_dir / 'summary.json'}")
-    print(f"TensorBoard: tensorboard --logdir {run_dir / 'tensorboard'}")
+    run_training(config, Path(output_dir), folds=args.folds)
 
 
 if __name__ == "__main__":

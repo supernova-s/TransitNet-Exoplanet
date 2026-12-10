@@ -30,13 +30,15 @@ Reported quantities, at the threshold in the config (default 0.5 on `sigmoid(log
 - accuracy
 - precision, recall, and F1 for the transit class
 - ROC-AUC and precision-recall AUC (average precision)
+- true-positive rate at a false-positive rate of 1%
+- recall at 98% precision, omitted when the precision-recall curve never reaches 98%
 - confusion matrix `[[tn, fp], [fn, tp]]`
 
 ROC-AUC and PR-AUC are omitted when the scored set contains only one class.
 
 ## TensorBoard
 
-`--logdir` writes the same test figures as training. It does not start a server.
+`--logdir` writes one event file for this score. It does not start a server.
 
 ```bash
 python -m evaluation.evaluate \
@@ -46,6 +48,16 @@ python -m evaluation.evaluate \
 tensorboard --logdir runs/eval_tb
 ```
 
-A fold score uses the tags `test/fold_01/*`. A directory score uses `test/heldout/*`. The curves are ROC, precision-recall, and the confusion matrix, plus `test_loss`, `roc_auc`, `pr_auc`, and the classification report.
+A fold score is tagged `test/fold_01`. A directory score is tagged `test/heldout`. The step is the fold number, or 0 for a directory score.
 
-Training already writes `foldNN/scores.npz` with `labels`, `scores`, and `logits` from the restored checkpoint. Those arrays are enough to redraw the ROC and PR curves without another forward pass.
+| Tag | What it shows |
+| --- | --- |
+| `test_loss` | Mean BCE-with-logits |
+| `ROC` | ROC curve. The legend is the ROC AUC |
+| `PR` | Precision-recall curve. The legend is average precision |
+| `confusion_matrix` | Counts at the decision threshold |
+| `classification_report` | Precision, recall, and F1 for both classes |
+
+ROC AUC and average precision are not separate scalar charts. A one-class set omits the ROC and PR figures. True-positive rate at 1% false-positive rate and recall at 98% precision are printed and written to the JSON report. Their cross-fold mean is the training tag `test/mean/metrics` in [Training](training.md), not a tag this command writes.
+
+`foldNN/scores.npz` from training stores `labels`, `scores`, and `logits` from the restored checkpoint. Those arrays redraw the ROC and PR curves without another forward pass.

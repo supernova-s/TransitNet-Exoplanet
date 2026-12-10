@@ -6,7 +6,7 @@ From the repository root, after the folded directories in [Data](data.md) are in
 python -m training.train --config configs/default.yaml
 ```
 
-`--output-dir` replaces `runtime.output_dir`. The run directory is always `<output>/<YYYYMMDDHHMMSS>_cv` under the repository root when you use the default `runs`.
+`--output-dir` replaces `runtime.output_dir`. `--folds N` trains only the first N splits of `runtime.k_folds` and leaves that value unchanged. The run directory is always `<output>/<YYYYMMDDHHMMSS>_cv` under the repository root when you use the default `runs`.
 
 ## What one run does
 
@@ -48,6 +48,7 @@ Values in `configs/default.yaml`:
 ```text
 runs/<timestamp>_cv/
     config.yaml
+    train.log
     splits.json
     summary.json
     tensorboard/
@@ -58,7 +59,7 @@ runs/<timestamp>_cv/
     fold02/ ...
 ```
 
-`checkpoint.pt` contains `state_dict`, `model`, `best_val_accuracy`, and `threshold`. `history.csv` columns are `epoch`, `train_loss`, `val_loss`, `test_loss`, and `val_accuracy`. The `test_loss` column is the current epoch. `scores.npz` stores `labels`, `scores`, and `logits` from the restored checkpoint, one row per test sample. `summary.json` repeats the classification report for that pass and includes `test.loss`. `splits.json` stores fold sizes, not the index lists.
+`train.log` is the trainer's stdout and stderr for that run. `checkpoint.pt` contains `state_dict`, `model`, `best_val_accuracy`, and `threshold`. `history.csv` columns are `epoch`, `train_loss`, `val_loss`, `test_loss`, and `val_accuracy`. The `test_loss` column is the current epoch. `scores.npz` stores `labels`, `scores`, and `logits` from the restored checkpoint, one row per test sample. `summary.json` repeats the classification report for that pass and includes `test.loss`. `splits.json` stores fold sizes, not the index lists.
 
 ## TensorBoard
 
@@ -73,14 +74,17 @@ Scalars, with the step equal to the epoch:
 - `training/fold_01/test_loss`
 - `training/fold_01/val_acc`
 
-After the best weights are restored, the test step is the fold number:
+After the best weights are restored, the test tags use the fold number as the step:
 
-- `test/fold_01/test_loss`
-- `test/fold_01/roc_auc`
-- `test/fold_01/pr_auc`
-- `test/fold_01/ROC`
-- `test/fold_01/PR`
-- `test/fold_01/confusion_matrix`
-- `test/fold_01/classification_report`
+| Tag | What it shows |
+| --- | --- |
+| `test/fold_01/test_loss` | Mean BCE-with-logits of the restored checkpoint |
+| `test/fold_01/ROC` | ROC curve. The legend is the ROC AUC |
+| `test/fold_01/PR` | Precision-recall curve. The legend is average precision |
+| `test/fold_01/confusion_matrix` | Counts at the decision threshold |
+| `test/fold_01/classification_report` | Precision, recall, and F1 for both classes |
+| `test/mean/metrics` | Text table of the finished folds. Rewritten after each fold; the step is how many folds are included |
 
-`training/fold_01/test_loss` and `test/fold_01/test_loss` can differ. The first is the last weights of an epoch. The second is the checkpoint kept for its validation accuracy. `pr_auc` is average precision. A test split with one class omits the ROC and PR figures, and the AUC fields in `summary.json` are `null`.
+With two or more folds, `test/mean/metrics` reports the mean and the sample standard deviation, in percent: accuracy, precision, recall, F1, true-positive rate at 1% false-positive rate, and recall at 98% precision, plus the parameter count. One finished fold prints the value alone. The same columns are in `summary.json` under `mean`.
+
+`training/fold_01/test_loss` is the last weights of an epoch. `test/fold_01/test_loss` is the checkpoint kept for its validation accuracy. A one-class test split omits the ROC and PR figures, and the AUC fields in `summary.json` are `null`.

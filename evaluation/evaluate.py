@@ -38,9 +38,11 @@ from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
+    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
+    roc_curve,
 )
 
 from evaluation.tensorboard_log import log_test, open_writer
@@ -59,11 +61,41 @@ from training.train import (
 )
 
 
+def tpr_at_fpr(labels: np.ndarray, scores: np.ndarray, max_fpr: float = 0.01) -> Optional[float]:
+    """Largest true-positive rate among ROC points with false-positive rate at most ``max_fpr``."""
+    y = np.asarray(labels, dtype=np.int64).reshape(-1)
+    if np.unique(y).size < 2:
+        return None
+    fpr, tpr, _thresholds = roc_curve(y, np.asarray(scores, dtype=np.float64).reshape(-1))
+    eligible = tpr[fpr <= max_fpr]
+    if eligible.size == 0:
+        return float(tpr[0])
+    return float(eligible.max())
+
+
+def recall_at_precision(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    min_precision: float = 0.98,
+) -> Optional[float]:
+    """Largest recall among precision-recall points with precision at least ``min_precision``."""
+    y = np.asarray(labels, dtype=np.int64).reshape(-1)
+    if np.unique(y).size < 2:
+        return None
+    precision, recall, _thresholds = precision_recall_curve(y, np.asarray(scores, dtype=np.float64).reshape(-1))
+    eligible = recall[precision >= min_precision]
+    if eligible.size == 0:
+        return None
+    return float(eligible.max())
+
+
 def metric_report(labels: np.ndarray, scores: np.ndarray, threshold: float = 0.5) -> dict[str, Any]:
     """Classification metrics at ``threshold`` on sigmoid scores.
 
     Transit is the positive class (label 1). ``roc_auc`` and ``pr_auc`` are
-    omitted when the scored set contains only one class.
+    omitted when the scored set contains only one class. ``tpr_at_fpr_0.01`` is
+    the true-positive rate at a false-positive rate of 1%. ``recall_at_precision_0.98``
+    is the recall at 98% precision, or ``None`` when the curve never reaches it.
     """
     labels = np.asarray(labels, dtype=np.int64).reshape(-1)
     scores = np.asarray(scores, dtype=np.float64).reshape(-1)
@@ -78,6 +110,8 @@ def metric_report(labels: np.ndarray, scores: np.ndarray, threshold: float = 0.5
         "precision_transit": float(precision_score(labels, predictions, pos_label=1, zero_division=0)),
         "recall_transit": float(recall_score(labels, predictions, pos_label=1, zero_division=0)),
         "f1_transit": float(f1_score(labels, predictions, pos_label=1, zero_division=0)),
+        "tpr_at_fpr_0.01": tpr_at_fpr(labels, scores, max_fpr=0.01),
+        "recall_at_precision_0.98": recall_at_precision(labels, scores, min_precision=0.98),
         "confusion_matrix": confusion_matrix(labels, predictions, labels=[0, 1]).tolist(),
     }
     if np.unique(labels).size > 1:
@@ -122,6 +156,10 @@ def _print_report(report: dict[str, Any]) -> None:
     print(f"precision (transit) = {report['precision_transit']:.4f}")
     print(f"recall (transit) = {report['recall_transit']:.4f}")
     print(f"f1 (transit) = {report['f1_transit']:.4f}")
+    if report.get("tpr_at_fpr_0.01") is not None:
+        print(f"tpr at fpr 1% = {report['tpr_at_fpr_0.01']:.4f}")
+    if report.get("recall_at_precision_0.98") is not None:
+        print(f"recall at precision 98% = {report['recall_at_precision_0.98']:.4f}")
     if report["roc_auc"] is not None:
         print(f"roc_auc = {report['roc_auc']:.4f}")
         print(f"pr_auc = {report['pr_auc']:.4f}")

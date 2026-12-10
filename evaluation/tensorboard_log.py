@@ -3,17 +3,21 @@
 Tags match the training dashboard:
 
 - ``training/fold_XX/{train_loss,val_loss,test_loss,val_acc}`` at each epoch
-- ``test/<tag>/{test_loss,roc_auc,pr_auc}`` and the ROC, PR, and confusion-matrix
-  figures on the restored checkpoint
+- ``test/<tag>/test_loss`` and the ROC, PR, and confusion-matrix figures on
+  the restored checkpoint
 
 ``<tag>`` is ``fold_01`` during cross-validation and ``heldout`` when a pair of
-directories is scored outside a fold. ``pr_auc`` is average precision, the same
-number stored in ``summary.json``.
+directories is scored outside a fold. ROC AUC and average precision are drawn
+in the figure legends, not as separate scalar charts. Average precision is the
+``pr_auc`` field in ``summary.json``. After each finished fold, training
+rewrites ``test/mean/metrics``, a text table of the mean and sample standard
+deviation of the folds so far.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
 
 import matplotlib
 
@@ -29,6 +33,93 @@ from sklearn.metrics import (
     roc_curve,
 )
 from torch.utils.tensorboard import SummaryWriter
+
+
+# Columns of the published five-fold test table, stored as fractions on each fold.
+CV_MEAN_FIELDS: tuple[tuple[str, str], ...] = (
+    ("accuracy", "Accuracy (%)"),
+    ("precision_transit", "Precision (%)"),
+    ("recall_transit", "Recall (%)"),
+    ("f1_transit", "F1-score (%)"),
+    ("tpr_at_fpr_0.01", "TPR @ FPR = 1% (%)"),
+    ("recall_at_precision_0.98", "Recall @ precision = 98% (%)"),
+)
+
+
+def cv_mean_metrics(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Mean and sample standard deviation of each test metric across folds.
+
+    A metric that is missing on a fold is left out of that column. ``std`` is
+    ``None`` when fewer than two folds have the value.
+    """
+    if not reports:
+        raise ValueError("At least one fold report is required.")
+    columns: dict[str, Any] = {}
+    for key, _label in CV_MEAN_FIELDS:
+        values = [float(report[key]) for report in reports if report.get(key) is not None]
+        if not values:
+            columns[key] = {"mean": None, "std": None, "n": 0}
+            continue
+        array = np.asarray(values, dtype=np.float64)
+        columns[key] = {
+            "mean": float(array.mean()),
+            "std": float(array.std(ddof=1)) if array.size > 1 else None,
+            "n": int(array.size),
+        }
+    return {"n_folds": len(reports), "metrics": columns}
+
+
+def format_cv_mean_text(reports: Sequence[Mapping[str, Any]], *, n_parameters: Optional[int] = None) -> str:
+    """Markdown table of cross-validation means, in percent, matching the paper table."""
+    summary = cv_mean_metrics(reports)
+    n_folds = int(summary["n_folds"])
+    if n_folds == 1:
+        title = "Test-set metrics for the single trained fold."
+        value_header = "Value"
+    else:
+        title = (
+            f"Test-set metrics averaged over {n_folds} folds. "
+            "The second number is the sample standard deviation."
+        )
+        value_header = "Mean ± std"
+    lines = [
+        title,
+        "",
+        f"| Metric | {value_header} |",
+        "| --- | --- |",
+    ]
+    for key, label in CV_MEAN_FIELDS:
+        column = summary["metrics"][key]
+        if column["mean"] is None:
+            shown = "—"
+        else:
+            percent = 100.0 * float(column["mean"])
+            if column["std"] is None:
+                shown = f"{percent:.1f}"
+            else:
+                shown = f"{percent:.1f} ± {100.0 * float(column['std']):.1f}"
+        lines.append(f"| {label} | {shown} |")
+    if n_parameters is not None:
+        lines.append(f"| Num. of params (K) | {n_parameters / 1000.0:.1f} |")
+    return "\n".join(lines)
+
+
+def log_cv_mean(
+    writer: SummaryWriter,
+    reports: Sequence[Mapping[str, Any]],
+    *,
+    n_parameters: Optional[int] = None,
+    step: int = 0,
+) -> str:
+    """Write the cross-validation mean table to ``test/mean/metrics`` and return the text.
+
+    ``step`` is the number of finished folds. Training calls this after each fold,
+    so the text updates before the run ends.
+    """
+    text = format_cv_mean_text(reports, n_parameters=n_parameters)
+    writer.add_text("test/mean/metrics", text, global_step=int(step))
+    writer.flush()
+    return text
 
 
 def open_writer(log_dir: Path) -> SummaryWriter:
@@ -98,8 +189,6 @@ def log_test(
 
     roc_auc = float(roc_auc_score(y, s))
     pr_auc = float(average_precision_score(y, s))
-    writer.add_scalar(f"{prefix}/roc_auc", roc_auc, int(step))
-    writer.add_scalar(f"{prefix}/pr_auc", pr_auc, int(step))
 
     fpr, tpr, _thresholds = roc_curve(y, s)
     fig_roc, ax_roc = plt.subplots(figsize=(5, 4))
