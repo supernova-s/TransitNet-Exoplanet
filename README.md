@@ -80,9 +80,6 @@ The trainer names each run `runs/<YYYYMMDDHHMMSS>_cv` and writes `fold01` throug
 | [Evaluation](docs/evaluation.md) | Classification metrics, ROC, and precision-recall |
 | [Transit time](docs/t0.md) | Mid-transit time on one folded curve |
 
-## Scope
-
-Sample construction, phase folding, the Earth-size injection-recovery test, the TLS and BLS comparison, and the search over real Kepler targets are not part of this repository. A checkpoint trained here can be scored on folded samples. Reproducing 93.0% also requires that recovery experiment and its calibrated threshold. Recall of this folded classifier is a different number.
 
 ## Layout
 
